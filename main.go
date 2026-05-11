@@ -485,4 +485,73 @@ func (d *doc) render(r Resume) {
 	}
 }
 
+// ---- Resume layout ----------------------------------------------------------
+
+func (d *doc) render(r Resume) {
+	// Name (centered, large)
+	d.y += 6
+	nw := strW(r.Name, true, szName)
+	d.text(r.Name, true, ml+(tw-nw)/2, d.y+szName, szName)
+	d.y += szName + 5
+
+	// Contact lines (centered)
+	for _, spans := range r.Header {
+		var lw float64
+		for _, sp := range spans {
+			lw += strW(sp.Text, sp.Bold, szSub)
+		}
+		d.drawSpans(spans, ml+(tw-lw)/2, d.y+szSub, szSub)
+		d.y += lhBody
+	}
+	d.y += 3
+	d.hline(ml, d.y, mr, 0.6)
+	d.y += 8
+
+	for _, sec := range r.Sections {
+		d.breakIfNeeded(szSec + lhBody + 10)
+
+		// Section heading: all-caps bold + thin rule
+		d.text(strings.ToUpper(sec.Title), true, ml, d.y+szSec, szSec)
+		d.y += szSec + 3
+		d.hline(ml, d.y, mr, 0.35)
+		d.y += 6
+
+		// Free paragraphs (Summary, Languages, etc.)
+		for _, para := range sec.Paragraphs {
+			for _, line := range wrapSpans(para, tw, szBody) {
+				d.breakIfNeeded(lhBody)
+				d.drawSpans(line, ml, d.y+szBody, szBody)
+				d.y += lhBody
+			}
+			d.y += 1
+		}
+
+		// Items: job/education entries
+		for i, item := range sec.Items {
+			d.breakIfNeeded(lhJob + lhBody)
+			if i > 0 {
+				d.y += 2
+			}
+			title, date := splitItemTitle(item.Title)
+			d.text(title, true, ml, d.y+szJob, szJob)
+			if date != "" {
+				d.textR(date, false, d.y+szJob, szBody)
+			}
+			d.y += lhJob
+
+			for _, bul := range item.Bullets {
+				for li, line := range wrapSpans(bul, tw-bIndent-bGap, szBody) {
+					d.breakIfNeeded(lhBody)
+					if li == 0 {
+						d.text(bullet, false, ml+bIndent, d.y+szBody, szBody)
+					}
+					d.drawSpans(line, ml+bIndent+bGap, d.y+szBody, szBody)
+					d.y += lhBody
+				}
+			}
+		}
+		d.y += 8
+	}
+}
+
 func main() {}
