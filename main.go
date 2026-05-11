@@ -248,4 +248,241 @@ func wrapSpans(spans []Span, maxW, size float64) [][]Span {
 	return lines
 }
 
+// ---- PDF builder ------------------------------------------------------------
+
+const (
+	pgW = 612.0
+	pgH = 792.0
+	ml  = 54.0  // margin left
+	mr  = 558.0 // margin right
+	mt  = 50.0  // margin top
+	mb  = 50.0  // margin bottom
+	tw  = mr - ml
+
+	szName = 20.0
+	szSub  = 9.5
+	szSec  = 9.5
+	szJob  = 10.0
+	szBody = 9.5
+
+	lhBody = 13.5
+	lhJob  = 14.5
+
+	bIndent = 10.0
+	bGap    = 8.0
+	bullet  = "\x95" // WinAnsi bullet
+)
+
+type link struct {
+	page    int
+	x, y   float64
+	w, h   float64
+	url    string
+}
+
+type pgBuf struct {
+	num   int
+	buf   bytes.Buffer
+	links []link
+}
+
+type doc struct {
+	pages []*pgBuf
+	cur   *pgBuf
+	y     float64
+}
+
+func newDoc() *doc {
+	d := &doc{}
+	d.newPage()
+	return d
+}
+
+func (d *doc) newPage() {
+	pg := &pgBuf{num: len(d.pages) + 1}
+	d.pages = append(d.pages, pg)
+	d.cur = pg
+	d.y = mt
+}
+
+func (d *doc) breakIfNeeded(h float64) {
+	if d.y+h > pgH-mb {
+		d.newPage()
+	}
+}
+
+func (d *doc) pdfY(y float64) float64 { return pgH - y }
+
+func (d *doc) hline(x1, y, x2, lw float64) {
+	fmt.Fprintf(&d.cur.buf, "%.2f w %.2f %.2f m %.2f %.2f l S\n",
+		lw, x1, d.pdfY(y), x2, d.pdfY(y))
+}
+
+// drawSpans renders mixed-style text in one BT block.
+// Using a single BT/ET with inline Tf switches ensures pdftotext
+// can extract text with correct word spacing.
+func (d *doc) drawSpans(spans []Span, x, baselineY, size float64) float64 {
+	b := &d.cur.buf
+	fmt.Fprintf(b, "BT\n/F1 %.1f Tf\n%.2f %.2f Td\n", size, x, d.pdfY(baselineY))
+	bold := false
+	cx := x
+	for _, sp := range spans {
+		if sp.Text == "" {
+			continue
+		}
+		if sp.Bold != bold {
+			bold = sp.Bold
+			f := "/F1"
+			if bold {
+				f = "/F2"
+			}
+			fmt.Fprintf(b, "%s %.1f Tf\n", f, size)
+		}
+		w := strW(sp.Text, sp.Bold, size)
+		fmt.Fprintf(b, "(%s) Tj\n", escape(sp.Text))
+		if sp.Link != "" {
+			d.cur.links = append(d.cur.links, link{
+				page: d.cur.num,
+				x: cx, y: baselineY - size - 1,
+				w: w, h: size + 3,
+				url: sp.Link,
+			})
+		}
+		cx += w
+	}
+	b.WriteString("ET\n")
+	return cx
+}
+
+func (d *doc) text(s string, bold bool, x, baseline, size float64) {
+	f := "/F1"
+	if bold {
+		f = "/F2"
+	}
+	fmt.Fprintf(&d.cur.buf, "BT\n%s %.1f Tf\n%.2f %.2f Td\n(%s) Tj\nET\n",
+		f, size, x, d.pdfY(baseline), escape(s))
+}
+
+func (d *doc) textR(s string, bold bool, baseline, size float64) {
+	d.text(s, bold, mr-strW(s, bold, size), baseline, size)
+}
+
+// escape makes a string safe to embed in a PDF literal string (...).
+// It handles WinAnsiEncoding (Latin-1 superset): ASCII passes through,
+// non-ASCII Latin-1 passes as raw bytes, above U+00FF becomes '-'.
+// The bullet constant (0x95) is handled specially since it's not valid UTF-8.
+func escape(s string) string {
+	// Normalise unicode punctuation to ASCII or WinAnsi equivalents
+	s = strings.ReplaceAll(s, "\u2013", "-")
+	s = strings.ReplaceAll(s, "\u2014", "--")
+	// PDF literal string escapes (must come before byte iteration)
+	s = strings.ReplaceAll(s, "\\", "\\\\")
+	s = strings.ReplaceAll(s, "(", "\\(")
+	s = strings.ReplaceAll(s, ")", "\\)")
+
+	var buf []byte
+	for i := 0; i < len(s); {
+		b := s[i]
+		if b < 0x80 {
+			buf = append(buf, b)
+			i++
+		} else if b == 0xE2 && i+2 < len(s) && s[i+1] == 0x80 {
+			// UTF-8 U+2022 BULLET = E2 80 A2 -> WinAnsi 0x95
+			if s[i+2] == 0xA2 {
+				buf = append(buf, 0x95)
+				i += 3
+				continue
+			}
+			buf = append(buf, '-')
+			i += 3
+		} else if b >= 0x80 && b < 0xC0 {
+			// Continuation byte or raw Latin-1 — pass through
+			buf = append(buf, b)
+			i++
+		} else if b >= 0xC0 && b < 0xE0 && i+1 < len(s) {
+			// 2-byte UTF-8 sequence -> Latin-1 if in range
+			r := rune(b&0x1F)<<6 | rune(s[i+1]&0x3F)
+			if r < 256 {
+				buf = append(buf, byte(r))
+			} else {
+				buf = append(buf, '-')
+			}
+			i += 2
+		} else {
+			buf = append(buf, '-')
+			i++
+		}
+	}
+	return string(buf)
+}
+
+// ---- Resume layout ----------------------------------------------------------
+
+func (d *doc) render(r Resume) {
+	// Name (centered, large)
+	d.y += 6
+	nw := strW(r.Name, true, szName)
+	d.text(r.Name, true, ml+(tw-nw)/2, d.y+szName, szName)
+	d.y += szName + 5
+
+	// Contact lines (centered)
+	for _, spans := range r.Header {
+		var lw float64
+		for _, sp := range spans {
+			lw += strW(sp.Text, sp.Bold, szSub)
+		}
+		d.drawSpans(spans, ml+(tw-lw)/2, d.y+szSub, szSub)
+		d.y += lhBody
+	}
+	d.y += 3
+	d.hline(ml, d.y, mr, 0.6)
+	d.y += 8
+
+	for _, sec := range r.Sections {
+		d.breakIfNeeded(szSec + lhBody + 10)
+
+		// Section heading: all-caps bold + thin rule
+		d.text(strings.ToUpper(sec.Title), true, ml, d.y+szSec, szSec)
+		d.y += szSec + 3
+		d.hline(ml, d.y, mr, 0.35)
+		d.y += 6
+
+		// Free paragraphs (Summary, Languages, etc.)
+		for _, para := range sec.Paragraphs {
+			for _, line := range wrapSpans(para, tw, szBody) {
+				d.breakIfNeeded(lhBody)
+				d.drawSpans(line, ml, d.y+szBody, szBody)
+				d.y += lhBody
+			}
+			d.y += 1
+		}
+
+		// Items: job/education entries
+		for i, item := range sec.Items {
+			d.breakIfNeeded(lhJob + lhBody)
+			if i > 0 {
+				d.y += 2
+			}
+			title, date := splitItemTitle(item.Title)
+			d.text(title, true, ml, d.y+szJob, szJob)
+			if date != "" {
+				d.textR(date, false, d.y+szJob, szBody)
+			}
+			d.y += lhJob
+
+			for _, bul := range item.Bullets {
+				for li, line := range wrapSpans(bul, tw-bIndent-bGap, szBody) {
+					d.breakIfNeeded(lhBody)
+					if li == 0 {
+						d.text(bullet, false, ml+bIndent, d.y+szBody, szBody)
+					}
+					d.drawSpans(line, ml+bIndent+bGap, d.y+szBody, szBody)
+					d.y += lhBody
+				}
+			}
+		}
+		d.y += 8
+	}
+}
+
 func main() {}
