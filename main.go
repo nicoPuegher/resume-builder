@@ -485,73 +485,163 @@ func (d *doc) render(r Resume) {
 	}
 }
 
-// ---- Resume layout ----------------------------------------------------------
+// ---- PDF file serialization -------------------------------------------------
 
-func (d *doc) render(r Resume) {
-	// Name (centered, large)
-	d.y += 6
-	nw := strW(r.Name, true, szName)
-	d.text(r.Name, true, ml+(tw-nw)/2, d.y+szName, szName)
-	d.y += szName + 5
+func (d *doc) save(path string) error {
+	var buf bytes.Buffer
+	buf.WriteString("%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
 
-	// Contact lines (centered)
-	for _, spans := range r.Header {
-		var lw float64
-		for _, sp := range spans {
-			lw += strW(sp.Text, sp.Bold, szSub)
-		}
-		d.drawSpans(spans, ml+(tw-lw)/2, d.y+szSub, szSub)
-		d.y += lhBody
+	off := map[int]int{}
+	next := 1
+
+	alloc := func() int { id := next; next++; return id }
+
+	catID := alloc()
+	pgsID := alloc()
+	f1ID := alloc()
+	f2ID := alloc()
+
+	pgIDs := make([]int, len(d.pages))
+	stIDs := make([]int, len(d.pages))
+	for i := range d.pages {
+		pgIDs[i] = alloc()
+		stIDs[i] = alloc()
 	}
-	d.y += 3
-	d.hline(ml, d.y, mr, 0.6)
-	d.y += 8
 
-	for _, sec := range r.Sections {
-		d.breakIfNeeded(szSec + lhBody + 10)
-
-		// Section heading: all-caps bold + thin rule
-		d.text(strings.ToUpper(sec.Title), true, ml, d.y+szSec, szSec)
-		d.y += szSec + 3
-		d.hline(ml, d.y, mr, 0.35)
-		d.y += 6
-
-		// Free paragraphs (Summary, Languages, etc.)
-		for _, para := range sec.Paragraphs {
-			for _, line := range wrapSpans(para, tw, szBody) {
-				d.breakIfNeeded(lhBody)
-				d.drawSpans(line, ml, d.y+szBody, szBody)
-				d.y += lhBody
-			}
-			d.y += 1
+	type ann struct {
+		annID int
+		actID int
+		lnk   link
+	}
+	var anns []ann
+	pgAnns := make([][]int, len(d.pages))
+	for _, pg := range d.pages {
+		for _, lk := range pg.links {
+			a := ann{annID: alloc(), actID: alloc(), lnk: lk}
+			anns = append(anns, a)
+			pgAnns[pg.num-1] = append(pgAnns[pg.num-1], a.annID)
 		}
+	}
 
-		// Items: job/education entries
-		for i, item := range sec.Items {
-			d.breakIfNeeded(lhJob + lhBody)
-			if i > 0 {
-				d.y += 2
-			}
-			title, date := splitItemTitle(item.Title)
-			d.text(title, true, ml, d.y+szJob, szJob)
-			if date != "" {
-				d.textR(date, false, d.y+szJob, szBody)
-			}
-			d.y += lhJob
+	wo := func(id int, s string) {
+		off[id] = buf.Len()
+		fmt.Fprintf(&buf, "%d 0 obj\n%s\nendobj\n", id, s)
+	}
+	ws := func(id int, data []byte) {
+		var z bytes.Buffer
+		zw := zlib.NewWriter(&z)
+		zw.Write(data)
+		zw.Close()
+		off[id] = buf.Len()
+		fmt.Fprintf(&buf, "%d 0 obj\n<</Length %d /Filter /FlateDecode>>\nstream\n",
+			id, z.Len())
+		buf.Write(z.Bytes())
+		buf.WriteString("\nendstream\nendobj\n")
+	}
 
-			for _, bul := range item.Bullets {
-				for li, line := range wrapSpans(bul, tw-bIndent-bGap, szBody) {
-					d.breakIfNeeded(lhBody)
-					if li == 0 {
-						d.text(bullet, false, ml+bIndent, d.y+szBody, szBody)
-					}
-					d.drawSpans(line, ml+bIndent+bGap, d.y+szBody, szBody)
-					d.y += lhBody
+	wo(catID, fmt.Sprintf("<</Type /Catalog /Pages %d 0 R>>", pgsID))
+
+	var kids strings.Builder
+	kids.WriteByte('[')
+	for i, id := range pgIDs {
+		if i > 0 {
+			kids.WriteByte(' ')
+		}
+		fmt.Fprintf(&kids, "%d 0 R", id)
+	}
+	kids.WriteByte(']')
+	wo(pgsID, fmt.Sprintf("<</Type /Pages /Kids %s /Count %d>>", kids.String(), len(d.pages)))
+
+	wo(f1ID, "<</Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding>>")
+	wo(f2ID, "<</Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding>>")
+
+	for i, pg := range d.pages {
+		ws(stIDs[i], pg.buf.Bytes())
+
+		annotStr := ""
+		if len(pgAnns[i]) > 0 {
+			var ab strings.Builder
+			ab.WriteByte('[')
+			for j, id := range pgAnns[i] {
+				if j > 0 {
+					ab.WriteByte(' ')
 				}
+				fmt.Fprintf(&ab, "%d 0 R", id)
 			}
+			ab.WriteByte(']')
+			annotStr = " /Annots " + ab.String()
 		}
-		d.y += 8
+
+		wo(pgIDs[i], fmt.Sprintf(
+			"<</Type /Page /Parent %d 0 R /MediaBox [0 0 %.0f %.0f]"+
+				" /Contents %d 0 R"+
+				" /Resources <</Font <</F1 %d 0 R /F2 %d 0 R>>>>%s>>",
+			pgsID, pgW, pgH, stIDs[i], f1ID, f2ID, annotStr,
+		))
 	}
+
+	for _, a := range anns {
+		lk := a.lnk
+		y1 := pgH - lk.y - lk.h
+		y2 := pgH - lk.y
+		wo(a.actID, fmt.Sprintf("<</Type /Action /S /URI /URI (%s)>>", escape(lk.url)))
+		wo(a.annID, fmt.Sprintf(
+			"<</Type /Annot /Subtype /Link /Rect [%.2f %.2f %.2f %.2f] /Border [0 0 0] /A %d 0 R>>",
+			lk.x, y1, lk.x+lk.w, y2, a.actID,
+		))
+	}
+
+	totalObjs := next - 1
+	xref := buf.Len()
+	fmt.Fprintf(&buf, "xref\n0 %d\n", totalObjs+1)
+	buf.WriteString("0000000000 65535 f \n")
+	for id := 1; id <= totalObjs; id++ {
+		fmt.Fprintf(&buf, "%010d 00000 n \n", off[id])
+	}
+	fmt.Fprintf(&buf, "trailer\n<</Size %d /Root %d 0 R>>\n", totalObjs+1, catID)
+	fmt.Fprintf(&buf, "startxref\n%d\n%%%%EOF\n", xref)
+
+	return os.WriteFile(path, buf.Bytes(), 0644)
 }
 
-func main() {}
+// ---- Main -------------------------------------------------------------------
+
+func main() {
+	if len(os.Args) < 2 {
+		fmt.Fprintln(os.Stderr, "usage: resumebuilder <input.md> [output.pdf]")
+		os.Exit(1)
+	}
+	mdPath := os.Args[1]
+	outPath := strings.TrimSuffix(mdPath, filepath.Ext(mdPath)) + ".pdf"
+	if len(os.Args) >= 3 {
+		outPath = os.Args[2]
+	}
+
+	data, err := os.ReadFile(mdPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(1)
+	}
+
+	resume := parseMarkdown(string(data))
+
+	fmt.Printf("Name:    %s\n", resume.Name)
+	fmt.Printf("Header:  %d line(s)\n", len(resume.Header))
+	for i, sec := range resume.Sections {
+		fmt.Printf("Section %d: [%s]  items=%d  paras=%d\n",
+			i+1, sec.Title, len(sec.Items), len(sec.Paragraphs))
+		for _, item := range sec.Items {
+			title, date := splitItemTitle(item.Title)
+			fmt.Printf("  - %q | %q  (%d bullets)\n", title, date, len(item.Bullets))
+		}
+	}
+
+	d := newDoc()
+	d.render(resume)
+
+	if err := d.save(outPath); err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Printf("OK  %s  (%d page)\n", outPath, len(d.pages))
+}
