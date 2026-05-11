@@ -154,4 +154,98 @@ func splitItemTitle(s string) (string, string) {
 	return strings.TrimSpace(s), ""
 }
 
+// ---- Font metrics (Helvetica WinAnsiEncoding) -------------------------------
+
+var wNormal = [95]int{
+	278, 278, 355, 556, 556, 889, 667, 191, 333, 333, 389, 584, 278, 333, 278, 278,
+	556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 278, 278, 584, 584, 584, 556,
+	1015, 667, 667, 722, 722, 667, 611, 778, 722, 278, 500, 667, 556, 833, 722, 778,
+	667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611,
+	333, 278, 333, 584, 556, 278,
+	556, 556, 500, 556, 556, 278, 556, 556, 222, 222, 500, 222, 833, 556, 556, 556,
+	556, 333, 500, 278, 556, 500, 722, 500, 500, 500,
+	334, 260, 334, 584,
+}
+
+var wBold = [95]int{
+	278, 333, 474, 556, 556, 889, 722, 238, 333, 333, 389, 584, 278, 333, 278, 278,
+	556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 333, 333, 584, 584, 584, 611,
+	975, 722, 722, 722, 722, 667, 611, 778, 722, 278, 556, 722, 611, 833, 722, 778,
+	667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611,
+	333, 278, 333, 584, 556, 278,
+	556, 611, 556, 611, 556, 333, 611, 611, 278, 278, 556, 278, 889, 611, 611, 611,
+	611, 389, 556, 333, 611, 556, 778, 556, 556, 500,
+	334, 260, 334, 584,
+}
+
+func glyphW(ch rune, bold bool, size float64) float64 {
+	if ch < 32 || ch > 126 {
+		return size * 0.556
+	}
+	w := wNormal[ch-32]
+	if bold {
+		w = wBold[ch-32]
+	}
+	return float64(w) * size / 1000.0
+}
+
+func strW(s string, bold bool, size float64) float64 {
+	var w float64
+	for _, ch := range s {
+		w += glyphW(ch, bold, size)
+	}
+	return w
+}
+
+// ---- Word wrap --------------------------------------------------------------
+
+func wrapSpans(spans []Span, maxW, size float64) [][]Span {
+	type tok struct {
+		text string
+		bold bool
+		link string
+	}
+	var tokens []tok
+	for _, sp := range spans {
+		for _, w := range strings.Fields(sp.Text) {
+			// If this word starts with punctuation (e.g. "," or "."),
+			// remove the trailing space from the previous token so it
+			// doesn't render as "Go ," instead of "Go,".
+			if len(tokens) > 0 && len(w) > 0 {
+				prev := tokens[len(tokens)-1].text
+				first := rune(w[0])
+				// Strip trailing space when this word starts with closing punctuation
+				if first == ',' || first == '.' || first == ':' || first == ';' || first == ')' {
+					tokens[len(tokens)-1].text = strings.TrimSuffix(prev, " ")
+				}
+				// Strip trailing space when previous token ended with opening paren
+				bare := strings.TrimSuffix(prev, " ")
+				if len(bare) > 0 && bare[len(bare)-1] == '(' {
+					tokens[len(tokens)-1].text = bare
+				}
+			}
+			tokens = append(tokens, tok{w + " ", sp.Bold, sp.Link})
+		}
+	}
+
+	var lines [][]Span
+	var cur []Span
+	var curW float64
+
+	for _, t := range tokens {
+		tw := strW(t.text, t.bold, size)
+		if curW+tw > maxW && len(cur) > 0 {
+			lines = append(lines, cur)
+			cur = nil
+			curW = 0
+		}
+		cur = append(cur, Span{Text: t.text, Bold: t.bold, Link: t.link})
+		curW += tw
+	}
+	if len(cur) > 0 {
+		lines = append(lines, cur)
+	}
+	return lines
+}
+
 func main() {}
